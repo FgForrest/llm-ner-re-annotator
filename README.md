@@ -24,6 +24,32 @@ ready to use as training data for a deterministic Stanza/spaCy pipeline.
 - **Production smoke test:** `scripts/run_smoke_test.{sh,ps1}` pushes 100 items per dataset through the whole pipeline on the target B200 hardware — a check of models, backends and the output format before the full production run.
 - **OWL ontology export (smoke test only):** smoke-test `--phase finalize` generates a full OWL 2 ontology — `.owl` (RDF/XML) + `.ttl` (Turtle) + optionally `.html` (via `pylode`). Built with `rdflib` (no hand-written serializers). It contains the TBox (Document/Entity classes + per-label subclasses + per-relation ObjectProperties) and the ABox (Document and Entity individuals + the relations between them). Combined + per-source split.
 
+## Agentic run (Claude Code + Codex, no GPU)
+
+The same phases and the **same output format** can be produced without the
+SGLang/vLLM servers: `python -m labeler.agentic` replaces only the LLM calls
+with headless agents working in batches (several items per call) —
+`claude -p` with Sonnet for extraction, `codex exec` with `gpt-6.2-sol`
+(medium reasoning) as the critic, `claude -p` with Opus as the revisor (and for
+taxonomy discovery). Readers, prompts, position computation and the whole
+`finalize` phase are the unchanged pipeline code.
+
+```bash
+./scripts/setup_agentic.sh                                   # one-off: .venv + Stanza
+RUN=runs/my-dataset
+.venv/bin/python -m labeler.agentic import export-xyz.json.gz --data-dir $RUN/data
+.venv/bin/python -m labeler.agentic all --data-dir $RUN/data --checkpoint-dir $RUN/checkpoints --limit 20   # trial
+.venv/bin/python -m labeler.agentic all --data-dir $RUN/data --checkpoint-dir $RUN/checkpoints              # full, resumes
+.venv/bin/python -m labeler.agentic status --checkpoint-dir $RUN/checkpoints
+```
+
+In Claude Code the `/agentic-label <export>` skill
+([.claude/skills/agentic-label/SKILL.md](.claude/skills/agentic-label/SKILL.md))
+drives these steps. Differences from the server pipeline: the combined
+(non-split) prompts are used, taxonomy discovery skips the embedding-based
+sampling/audit, and models, effort and batch sizes are set per role with
+`--{extract,critic,revise,taxonomy}-{backend,model,effort}`.
+
 ## Taxonomy (universal across domains)
 
 **Entity categories** (16 general classes, Czech UPPERCASE names — they match the Mudrc C# enum):
