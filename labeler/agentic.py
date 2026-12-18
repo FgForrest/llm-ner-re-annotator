@@ -47,6 +47,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
+from .delta import apply_delta, compact_graph, describe_changes, foreign_categories
+
 logger = logging.getLogger("labeler.agentic")
 
 # Výchozí role → (backend, model, effort). Přepíše se flagy / env.
@@ -54,7 +56,7 @@ PHASE_DEFAULTS: dict[str, tuple[str, str, Optional[str]]] = {
     "taxonomy": ("claude", "claude-opus-5-5", None),
     "extract": ("claude", "claude-sonnet-5-5", None),
     "critic": ("codex", "gpt-6.2-sol", "medium"),
-    "revise": ("claude", "claude-opus-5-5", None),
+    "revise": ("claude", "claude-opus-5-5", "medium"),
 }
 
 # Dávkování: (max položek, max znaků vstupu) na jedno volání agenta.
@@ -62,6 +64,12 @@ BATCH_DEFAULTS: dict[str, tuple[int, int]] = {
     "extract": (8, 16000),
     "critic": (8, 20000),
     "revise": (6, 16000),
+}
+# Delta režim: vstup je zhuštěný a odpověď krátká, takže se do volání vejde víc
+# položek a pevná režie volání (u codexu víc než polovina vstupu) se rozpustí.
+DELTA_BATCH_DEFAULTS: dict[str, tuple[int, int]] = {
+    "critic": (8, 30000),
+    "revise": (6, 30000),
 }
 
 # Po tolika po sobě jdoucích selháních backendu (limit předplatného, výpadek
@@ -137,6 +145,20 @@ async def _run_cli(
     )
 
 
+def claude_env() -> dict:
+    """Prostředí pro `claude -p`. Úsilí se řídí jen přepínači běhu, ne tím, co
+    zdědíme ze session, ze které je pipeline puštěná. Cache na 5 minut: vstup
+    dávky se už nikdy znovu nečte a hodinová cache stojí na zápis 2× cenu
+    vstupu místo 1,25×; systémový prompt se při souběhu drží teplý sám."""
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("CLAUDE_EFFORT", "CLAUDE_CODE_EFFORT_LEVEL")
+    }
+    env.setdefault("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "64000")
+    env.setdefault("FORCE_PROMPT_CACHING_5M", "1")
+    return env
+
+
 @dataclass
 class Backend:
     """Jeden headless agent. `complete()` = jedno bezstavové volání bez nástrojů."""
@@ -178,10 +200,8 @@ class Backend:
             ]
             if self.effort:
                 argv += ["--effort", self.effort]
-            env = dict(os.environ)
-            env.setdefault("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "64000")
             code, out, err = await _run_cli(
-                argv, user, timeout=self.timeout_s, cwd=tmp, env=env
+                argv, user, timeout=self.timeout_s, cwd=tmp, env=claude_env()
             )
         try:
             data = json.loads(out)
@@ -210,7 +230,11 @@ class Backend:
     async def _codex(self, system: str, user: str) -> Completion:
         # Prázdný pracovní adresář + read-only sandbox: codex nevidí repozitář
         # ani AGENTS.md a nemá co spouštět — jen odpoví textem.
-        with tempfile.TemporaryDirectory(prefix="labeler-codex-") as tmp:
+        # Složka je stálá: její cesta je v úvodním kontextu codexu a náhodný název
+        # by u každého volání zneplatnil cache všeho, co je za ní (~2 300 tokenů).
+        cwd = Path(tempfile.gettempdir()) / f"labeler-codex-{os.getuid()}"
+        cwd.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="labeler-codex-out-") as tmp:
             out_path = Path(tmp) / "last_message.txt"
             argv = [
                 "codex", "exec",
@@ -229,7 +253,7 @@ class Backend:
                 argv += ["-c", f'service_tier="{self.service_tier}"']
             argv.append("-")
             code, out, err = await _run_cli(
-                argv, f"{system}\n\n{user}", timeout=self.timeout_s, cwd=tmp
+                argv, f"{system}\n\n{user}", timeout=self.timeout_s, cwd=str(cwd)
             )
             text = (
                 out_path.read_text(encoding="utf-8", errors="replace")
@@ -341,9 +365,10 @@ _FLAT_OBJECT_RE = re.compile(r"\{[^{}]*\}")
 def _salvage_line(line: str) -> Optional[dict]:
     """Z řádku, který nejde naparsovat jako celek, vytáhne jednotlivé entity a
     relace (ploché {...} objekty) a vadné prvky zahodí. Jen pro výstupy s grafem
-    (extract / revise) — verdikt kritika se nezachraňuje, ten se zopakuje."""
+    (extract / revise) — verdikt kritika se nezachraňuje, ten se zopakuje. Stejně
+    tak delta: z jejích zlomků by vznikl "celý" graf jen z přidaných entit."""
     m = _KEY_RE.search(line)
-    if m is None or '"status"' in line:
+    if m is None or '"status"' in line or '"delta"' in line:
         return None
     try:
         json.loads(line)
@@ -381,6 +406,8 @@ _P_ORIGINAL = "<<PŮVODNÍ VÝSTUP>>"
 _P_STATUS = "<<STATUS KRITIKA>>"
 _P_REASONING = "<<ZDŮVODNĚNÍ KRITIKA>>"
 _P_CORRECTED = "<<NÁVRH KRITIKA>>"
+_P_CHANGES = "<<ZMĚNY KRITIKA>>"
+_P_CURRENT = "<<AKTUÁLNÍ VERZE>>"
 
 _BATCH_HEADER = """REŽIM DÁVKY
 ═══════════
@@ -425,9 +452,106 @@ _FIELD_NOTE = (
 )
 
 
-def build_instructions(phase: str, taxonomy=None) -> str:
+_DELTA_SHAPE = (
+    '{"drop": ["e3"], "relabel": {"e5": "LABEL"}, "retext": {"e7": "přesný text"}, '
+    '"add": [{"ref": "n1", "text": "…", "category": "LABEL"}], "unlink": ["r2"], '
+    '"link": [{"s": "e1", "rel": "is_a", "o": "n1"}]}'
+)
+
+_DELTA_CONTRACT = {
+    "critic": (
+        '{"key": "…", "status": "ok" | "revised" | "reject", "reasoning": "…"} '
+        '— u "revised" navíc "delta" se změnami proti NAVRŽENÉ EXTRAKCI'
+    ),
+    "revise": (
+        '{"key": "…", "delta": {…}, "reasoning": "<co jsi z kritiky odmítl nebo doplnil>"}'
+    ),
+}
+
+_DELTA_NOTE = {
+    "critic": (
+        "NEOPISUJ celý graf. Vrať jen změny; co v deltě není, zůstává beze změny."
+    ),
+    "revise": (
+        "NEOPISUJ celý graf. Vrať jen změny proti AKTUÁLNÍ VERZI; co v deltě není, "
+        'zůstává beze změny. Když s ní souhlasíš celou, "delta" vynech.'
+    ),
+}
+
+_DELTA_INPUT_NOTE = (
+    '"reasoning" je nejvýš JEDNA krátká věta.\n'
+    "- Grafy v položkách jsou zapsané zkráceně, jeden prvek na řádek: entita "
+    "`id|LABEL|text`, relace `id|subjekt|typ_relace|objekt`."
+)
+
+_DELTA_FIELDS_NOTE = (
+    "Tvar delty (každé pole je volitelné): " + _DELTA_SHAPE + "\n"
+    "  drop = smazat entity (jejich relace zmizí samy), relabel = změnit kategorii, "
+    "retext = opravit rozsah entity, add = nové entity (vlastní ref n1, n2, …), "
+    "unlink = smazat relace podle id, link = nové relace mezi id nebo ref. "
+    '"text" je PŘESNÝ podřetězec textu položky. Pozice, lemmata ani české názvy '
+    "relací nevracej."
+)
+
+# Normalizace taxonomie: část extrakcí mohla vzniknout s jiným slovníkem
+# kategorií. "Oprav na nejbližší" by z obecných slov dělalo ORGANIZACE apod.
+_NORMALIZE_RULE = (
+    "Kategorie MIMO tento seznam pochází z jiné taxonomie a ve výsledku NESMÍ\n"
+    "   zůstat ani jedna. Když entita významem opravdu odpovídá některému labelu ze\n"
+    "   seznamu, přeřaď ji. Jinak ji SMAŽ — obecná slova, témata a činnosti nikam\n"
+    "   nepatří a label se jim nepřiděluje jen proto, že je nejblíž."
+)
+# Pravidlo "doplň labely, které v návrhu chybí" tu záměrně není: v pilotu je
+# kritik doplnil i bez něj a s ním přidával o ~12 % víc entit než plný režim.
+_NORMALIZE_VERDICT = (
+    "ROZHODOVACÍ PRAVIDLO:\n"
+    "- kategorie mimo seznam → 'revised', samy o sobě NIKDY 'reject'\n"
+)
+
+# (fáze, režim) → náhrady v originálním promptu. Nahrazujeme, nepřidáváme: dvě
+# protichůdná pravidla vedle sebe by si model vyložil pokaždé jinak.
+_PROMPT_SWAPS: dict[tuple[str, str], list[tuple[str, str]]] = {
+    ("critic", "delta"): [
+        ('"corrected": {"entities": [...], "relations": [...]}}', '"delta": {<jen změny>}}'),
+        ('"status", "reasoning" a volitelně "corrected":', '"status", "reasoning" a volitelně "delta":'),
+    ],
+    ("revise", "delta"): [
+        ("→ vrať OPRAVENÝ výstup.", "→ jeho změny ponech."),
+        ("→ vrať původní\n     výstup beze změn.", "→ jeho\n     změnu vrať zpět."),
+        ('Vrať POUZE validní JSON s klíči "entities" a "relations". Žádný text navíc.',
+         "Tvar odpovědi určuje REŽIM DÁVKY výše. Žádný text navíc."),
+        (f"TVŮJ PŮVODNÍ VÝSTUP:\n{_P_ORIGINAL}\n", f"ZMĚNY KRITIKA V TVÉM VÝSTUPU:\n{_P_CHANGES}\n"),
+        (f"KRITIKEM NAVRHOVANÝ OPRAVENÝ VÝSTUP (pouze pro referenci):\n{_P_CORRECTED}",
+         f"AKTUÁLNÍ VERZE (tvůj výstup po změnách kritika):\n{_P_CURRENT}"),
+        ('Vrať JSON s klíči "entities" a "relations" — opravený nebo původní:',
+         'Vrať JSON s klíči "reasoning" a volitelně "delta":'),
+    ],
+    ("critic", "normalize"): [
+        ("Teprve kategorii, která v seznamu NENÍ, oprav na nejbližší z něj.", _NORMALIZE_RULE),
+        ("ROZHODOVACÍ PRAVIDLO:\n", _NORMALIZE_VERDICT),
+    ],
+    ("revise", "normalize"): [
+        ("Teprve kategorii, která v seznamu NENÍ, oprav na nejbližší z něj.", _NORMALIZE_RULE),
+    ],
+}
+
+
+def _swap(text: str, pairs: list[tuple[str, str]]) -> str:
+    for old, new in pairs:
+        if text.count(old) != 1:
+            raise ValueError(f"prompt se změnil, náhrada nesedí: {old[:60]!r}")
+        text = text.replace(old, new)
+    return text
+
+
+def build_instructions(
+    phase: str, taxonomy=None, *, delta: bool = False, normalize: bool = False
+) -> str:
     """System prompt fáze: protokol dávky + originální prompty z labeler.prompts
-    (system + šablona zadání s <<…>> místo hodnot položky)."""
+    (system + šablona zadání s <<…>> místo hodnot položky).
+
+    `delta` = agent vrací jen změny (viz labeler.delta); `normalize` = výsledek
+    smí obsahovat jen kategorie taxonomie. Obojí jen pro critic / revise."""
     from .prompts import (
         _relations_table,
         build_critic_messages,
@@ -461,9 +585,19 @@ def build_instructions(phase: str, taxonomy=None) -> str:
     for ph in (_P_PROPOSED, _P_ORIGINAL, _P_CORRECTED):
         template = template.replace(json.dumps(ph, ensure_ascii=False), ph)
 
+    contract, note = _OUTPUT_CONTRACT[phase], _FIELD_NOTE
+    if phase in ("critic", "revise"):
+        for mode, on in (("delta", delta), ("normalize", normalize and taxonomy is not None)):
+            if on:
+                joined = _swap(system + "\0" + template, _PROMPT_SWAPS[phase, mode])
+                system, template = joined.split("\0")
+        if delta:
+            contract = _DELTA_CONTRACT[phase]
+            note = f"{_DELTA_NOTE[phase]}\n- {_DELTA_FIELDS_NOTE}\n- {_DELTA_INPUT_NOTE}"
+
     header = _BATCH_HEADER.replace(
-        "{output_contract}", _OUTPUT_CONTRACT[phase]
-    ).replace("{field_note}", _FIELD_NOTE)
+        "{output_contract}", contract
+    ).replace("{field_note}", note)
     if phase in ("critic", "revise"):
         # Combined critic/revisor prompt slovník relací neobsahuje (extractor
         # ano) — bez něj si agent vymýšlí nové typy relací.
@@ -506,11 +640,17 @@ def _graph_json(graph: dict) -> str:
     return json.dumps(_slim_graph(graph), ensure_ascii=False)
 
 
+def _dump_slim(graph) -> dict:
+    return _slim_graph(graph.model_dump(mode="json"))
+
+
 def _block(key: str, parts: list[tuple[str, str]]) -> str:
     lines = [f'<polozka key="{key}">']
     for name, value in parts:
         if name in (_P_TEXT,):
             lines.append(f'{name}:\n"""\n{value}\n"""')
+        elif "\n" in value:
+            lines.append(f"{name}:\n{value}")
         else:
             lines.append(f"{name}: {value}")
     lines.append("</polozka>")
@@ -648,6 +788,7 @@ async def run_phase(
                 "model": backend.model,
                 "latency_ms": int(comp.seconds * 1000 / max(1, len(batch))),
                 "attempt": attempt,
+                "last": attempt >= max_attempts,
             }
             ok = 0
             for t in batch:
@@ -743,23 +884,73 @@ def _work_dir(phase: str) -> Path:
     return CONFIG.checkpoint_dir / "agentic" / phase
 
 
-def _graph_from_obj(obj: dict, text: str):
-    """Odpověď položky → validní SkoGraph s pozicemi, nebo None (chybí entity)."""
-    from .ner_re_split import assemble_graph, extract_list
-    from .positions import compute_entity_positions
-
-    has_entities = isinstance(obj.get("entities"), list) or any(
+def _has_entities(obj: dict) -> bool:
+    return isinstance(obj.get("entities"), list) or any(
         isinstance(obj.get(w), dict) and isinstance(obj[w].get("entities"), list)
         for w in ("corrected", "graph")
     )
-    if not has_entities:
-        return None
-    graph = assemble_graph(
-        extract_list(obj, "entities"), extract_list(obj, "relations")
-    )
+
+
+def _graph_from_obj(obj: dict, text: str):
+    """Odpověď položky → validní SkoGraph s pozicemi, nebo None (chybí entity)."""
+    out = _output_graph(obj, None, text, allowed=None, last=True)
+    return out[0] if out else None
+
+
+def _build_graph(entities: list, relations: list, text: str, *, allowed=None, last: bool = True):
+    """Entity + relace → (validní SkoGraph s pozicemi, poznámka).
+
+    S `allowed` nesmí projít kategorie mimo taxonomii: dokud zbývá pokus, vyhodí
+    ValueError (položka se zopakuje), při posledním je odstraní kód. Dělá se to
+    před výpočtem pozic, aby cizí entita nevytlačila překrývající se platnou."""
+    from .ner_re_split import assemble_graph
+    from .positions import compute_entity_positions
+
+    graph = assemble_graph(entities, relations)
+    note = ""
+    foreign = foreign_categories([{"category": e.category} for e in graph.entities], allowed)
+    if foreign:
+        if not last:
+            raise ValueError(f"kategorie mimo taxonomii: {foreign}")
+        keep = [e for e in graph.entities if e.category in allowed]
+        ids = {e.id for e in keep}
+        graph.relations = [
+            r for r in graph.relations if r.subjectId in ids and r.objectId in ids
+        ]
+        graph.entities = keep
+        note = f"[auto-fix] kód odstranil entity s kategorií mimo taxonomii: {foreign}"
     compute_entity_positions(text, graph)
     graph.build_triples()
-    return graph
+    return graph, note
+
+
+def _output_graph(obj: dict, base: Optional[dict], text: str, *, allowed, last: bool):
+    """Odpověď kritika / revizora → (graf, poznámka), nebo None (graf v ní není).
+    `base` = graf, proti kterému je delta; None = režim celého grafu."""
+    from .ner_re_split import extract_list
+
+    if base is not None and "delta" in obj:
+        graph, problems = apply_delta(base, obj["delta"] or {})
+        if problems:
+            if not last:
+                raise ValueError(f"vadná delta: {problems[:3]}")
+            logger.warning(f"[delta] {obj.get('key')}: přeskočeno {problems[:5]}")
+        entities, relations = graph["entities"], graph["relations"]
+    elif _has_entities(obj):
+        entities, relations = extract_list(obj, "entities"), extract_list(obj, "relations")
+    else:
+        return None
+    return _build_graph(entities, relations, text, allowed=allowed, last=last)
+
+
+def _modes(args: argparse.Namespace, taxonomy) -> tuple[bool, Optional[set]]:
+    """(delta režim, povolené kategorie nebo None = nekontrolovat)."""
+    delta = getattr(args, "output_mode", "full") == "delta"
+    if not getattr(args, "normalize_taxonomy", False):
+        return delta, None
+    if taxonomy is None:
+        raise SystemExit("--normalize-taxonomy vyžaduje entity_taxonomy.json v checkpoint složce")
+    return delta, set(taxonomy.codes)
 
 
 async def phase_extract(args: argparse.Namespace) -> PhaseStats:
@@ -872,9 +1063,15 @@ def _dedup_key(*parts) -> str:
     ).hexdigest()
 
 
-def critic_result_from_obj(obj: dict, extraction, *, model: str, latency_ms: int):
+def critic_result_from_obj(
+    obj: dict, extraction, *, model: str, latency_ms: int,
+    delta: bool = False, allowed: Optional[set] = None, last: bool = True,
+):
     """Odpověď critica pro jednu položku → CriticResult. Stejná pravidla jako
-    `critic._critique_one` (neznámý status → ok, revised bez grafu → ok)."""
+    `critic._critique_one` (neznámý status → ok, revised bez grafu → ok).
+
+    S `allowed` nestačí ani verdikt "ok", když v extrakci zůstává kategorie mimo
+    taxonomii: finalize by ji pustil dál."""
     from .schemas import CriticResult
 
     status = obj.get("status", "ok")
@@ -886,11 +1083,27 @@ def critic_result_from_obj(obj: dict, extraction, *, model: str, latency_ms: int
         status = "ok"
 
     corrected = None
+    original = _dump_slim(extraction.graph)
     if status == "revised":
-        corrected = _graph_from_obj(obj, extraction.input_text)
-        if corrected is None:
+        out = _output_graph(
+            obj, original if delta else None, extraction.input_text,
+            allowed=allowed, last=last,
+        )
+        if out is None:
+            if delta and not last:
+                raise ValueError('revised bez "delta"')
             status = "ok"
             reasoning = f"[auto-fix] revised bez corrected: {reasoning}"
+        else:
+            corrected, note = out
+            reasoning = f"{note} | {reasoning}" if note else reasoning
+    if status == "ok" and foreign_categories(original["entities"], allowed):
+        corrected, note = _build_graph(
+            original["entities"], original["relations"], extraction.input_text,
+            allowed=allowed, last=last,
+        )
+        status = "revised"
+        reasoning = f"{note} | {reasoning}"
 
     return CriticResult(
         item_id=extraction.item_id,
@@ -913,6 +1126,7 @@ async def phase_critic(args: argparse.Namespace) -> PhaseStats:
     from .taxonomy import load_taxonomy_if_exists
 
     taxonomy = load_taxonomy_if_exists()
+    delta, allowed = _modes(args, taxonomy)
     backend = make_backend("critic", args)
     tasks: list[Task] = []
     writers: dict[bool, JsonlWriter] = {}
@@ -946,10 +1160,15 @@ async def phase_critic(args: argparse.Namespace) -> PhaseStats:
                 def ingest(obj: dict, meta: dict, *, _g=group, _w=writers[is_synth]) -> Optional[str]:
                     if "status" not in obj:
                         return 'chybí pole "status"'
-                    for ex in _g:
-                        _w.write(critic_result_from_obj(
+                    results = [
+                        critic_result_from_obj(
                             obj, ex, model=meta["model"], latency_ms=meta["latency_ms"],
-                        ))
+                            delta=delta, allowed=allowed, last=meta["last"],
+                        )
+                        for ex in _g
+                    ]
+                    for res in results:
+                        _w.write(res)
                     return None
 
                 def give_up(reason: str, *, _g=group, _w=writers[is_synth]) -> None:
@@ -975,15 +1194,18 @@ async def phase_critic(args: argparse.Namespace) -> PhaseStats:
                     block=_block(key, [
                         (_P_CONTEXT, first.context or "(žádná)"),
                         (_P_TEXT, first.input_text),
-                        (_P_PROPOSED, _graph_json(first.graph.model_dump(mode="json"))),
+                        (_P_PROPOSED, compact_graph(_dump_slim(first.graph)) if delta
+                         else _graph_json(first.graph.model_dump(mode="json"))),
                     ]),
                     ingest=ingest,
                     give_up=give_up,
                 ))
 
-        max_items, max_chars = _batch_size("critic", args)
+        max_items, max_chars = _batch_size("critic", args, delta=delta)
         return await run_phase(
-            "critic", tasks, backend, build_instructions("critic", taxonomy),
+            "critic", tasks, backend,
+            build_instructions(
+                "critic", taxonomy, delta=delta, normalize=allowed is not None),
             work_dir=_work_dir("critic"), parallel=args.parallel,
             max_items=max_items, max_chars=max_chars, max_attempts=args.max_attempts,
         )
@@ -1001,12 +1223,14 @@ async def phase_revise(args: argparse.Namespace) -> PhaseStats:
     from pydantic import ValidationError
 
     from .config import critic_path, extraction_path
-    from .io_utils import atomic_write_jsonl, read_jsonl
+    from .io_utils import JsonlWriter, read_jsonl
     from .schemas import CriticResult, ExtractorResult
     from .taxonomy import load_taxonomy_if_exists
 
     taxonomy = load_taxonomy_if_exists()
+    delta, allowed = _modes(args, taxonomy)
     tasks: list[Task] = []
+    branches: list[tuple] = []
     n = 0
     for is_synth in (False, True):
         crit_p = critic_path(synthetic=is_synth)
@@ -1027,14 +1251,18 @@ async def phase_revise(args: argparse.Namespace) -> PhaseStats:
             except ValidationError:
                 continue
 
-        # Stav větve sdílený všemi úlohami; po každé položce atomický přepis.
-        updated: dict[str, CriticResult] = {}
-
-        def flush(*, _records=records, _updated=updated, _p=crit_p) -> None:
-            atomic_write_jsonl(
-                _p,
-                [_updated.get(r.item_id, r).model_dump(mode="json") for r in _records],
+        # Hotové položky jdou hned do žurnálu a do critic_results se zapracují
+        # najednou na konci. Přepisovat po každé položce celý soubor by u velkého
+        # běhu znamenalo terabajty zápisů. Po pádu se žurnál zapracuje tady.
+        journal_p = crit_p.with_suffix(".journal.jsonl")
+        if journal_p.exists():
+            records = _merge_revisions(
+                crit_p, journal_p, records,
+                {r["item_id"]: CriticResult(**r) for r in read_jsonl(journal_p)},
             )
+        updated: dict[str, CriticResult] = {}
+        journal = JsonlWriter(journal_p).__enter__()
+        branches.append((crit_p, journal_p, records, updated, journal))
 
         groups: dict[str, list[tuple[CriticResult, ExtractorResult]]] = {}
         for cr in records:
@@ -1057,46 +1285,89 @@ async def phase_revise(args: argparse.Namespace) -> PhaseStats:
             key = f"r{n:06d}"
             cr0, ex0 = group[0]
 
-            def ingest(obj: dict, meta: dict, *, _g=group, _flush=flush, _u=updated) -> Optional[str]:
+            def ingest(obj: dict, meta: dict, *, _g=group, _j=journal, _u=updated) -> Optional[str]:
                 why = obj.get("reasoning")
                 for cr, ex in _g:
-                    graph = _graph_from_obj(obj, ex.input_text)
-                    if graph is None:
-                        return 'chybí pole "entities"'
+                    base = None
+                    if delta:
+                        base = _dump_slim(cr.corrected or ex.graph)
+                        if "reasoning" in obj:
+                            obj.setdefault("delta", {})  # bez delty = souhlas
+                    out = _output_graph(
+                        obj, base, ex.input_text, allowed=allowed, last=meta["last"],
+                    )
+                    if out is None:
+                        return f'chybí pole "{"delta" if delta else "entities"}"'
+                    graph, auto = out
                     note = f"Revisor re-eval po kritice (status={cr.status})"
+                    if auto:
+                        note = f"{note} {auto}"
                     if isinstance(why, str) and why.strip():
                         note = f"{note}: {why.strip()}"
                     _u[cr.item_id] = cr.model_copy(update={
                         "extractor_revised": graph,
                         "extractor_revised_reasoning": note[:2000],
                     })
-                _flush()
+                for cr, _ in _g:
+                    _j.write(_u[cr.item_id])
                 return None
 
             parts = [
                 (_P_CONTEXT, ex0.context or "(žádná)"),
                 (_P_TEXT, ex0.input_text),
-                (_P_ORIGINAL, _graph_json(ex0.graph.model_dump(mode="json"))),
-                (_P_STATUS, cr0.status),
-                (_P_REASONING, cr0.reasoning),
             ]
-            if cr0.corrected is not None:
-                parts.append(
-                    (_P_CORRECTED, _graph_json(cr0.corrected.model_dump(mode="json")))
-                )
+            if delta:
+                # Místo dvou skoro stejných grafů jeden + výpis rozdílů: stejná
+                # informace, asi o třetinu kratší vstup.
+                original = _dump_slim(ex0.graph)
+                current = _dump_slim(cr0.corrected) if cr0.corrected else original
+                parts += [
+                    (_P_CHANGES, describe_changes(original, current)),
+                    (_P_STATUS, cr0.status),
+                    (_P_REASONING, cr0.reasoning),
+                    (_P_CURRENT, compact_graph(current)),
+                ]
+            else:
+                parts += [
+                    (_P_ORIGINAL, _graph_json(ex0.graph.model_dump(mode="json"))),
+                    (_P_STATUS, cr0.status),
+                    (_P_REASONING, cr0.reasoning),
+                ]
+                if cr0.corrected is not None:
+                    parts.append(
+                        (_P_CORRECTED, _graph_json(cr0.corrected.model_dump(mode="json")))
+                    )
             tasks.append(Task(key=key, block=_block(key, parts), ingest=ingest))
 
-    max_items, max_chars = _batch_size("revise", args)
-    return await run_phase(
-        "revise", tasks, make_backend("revise", args),
-        build_instructions("revise", taxonomy),
-        work_dir=_work_dir("revise"), parallel=args.parallel,
-        max_items=max_items, max_chars=max_chars, max_attempts=args.max_attempts,
-    )
+    max_items, max_chars = _batch_size("revise", args, delta=delta)
+    try:
+        return await run_phase(
+            "revise", tasks, make_backend("revise", args),
+            build_instructions("revise", taxonomy, delta=delta, normalize=allowed is not None),
+            work_dir=_work_dir("revise"), parallel=args.parallel,
+            max_items=max_items, max_chars=max_chars, max_attempts=args.max_attempts,
+        )
+    finally:
+        for crit_p, journal_p, records, updated, journal in branches:
+            journal.__exit__(None, None, None)
+            _merge_revisions(crit_p, journal_p, records, updated)
 
 
-def _batch_size(phase: str, args: argparse.Namespace) -> tuple[int, int]:
-    items, chars = BATCH_DEFAULTS[phase]
+def _merge_revisions(crit_p: Path, journal_p: Path, records: list, updated: dict) -> list:
+    """Zapracuje revize do critic_results (atomicky) a žurnál smaže."""
+    from .io_utils import atomic_write_jsonl
+
+    merged = [updated.get(r.item_id, r) for r in records]
+    if updated:
+        atomic_write_jsonl(crit_p, (r.model_dump(mode="json") for r in merged))
+    journal_p.unlink()
+    return merged
+
+
+def _batch_size(
+    phase: str, args: argparse.Namespace, *, delta: bool = False
+) -> tuple[int, int]:
+    items, chars = (DELTA_BATCH_DEFAULTS if delta else BATCH_DEFAULTS)[phase]
     return (args.batch_items or items, args.batch_chars or chars)
 
 
@@ -1399,6 +1670,8 @@ def build_parser() -> argparse.ArgumentParser:
         run.add_argument(f"--{ph}-backend", choices=["claude", "codex"], default=None, help=f"default {kind}")
         run.add_argument(f"--{ph}-model", default=None, help=f"default {model}")
         run.add_argument(f"--{ph}-effort", default=None, help=f"default {effort or 'výchozí modelu'}")
+    run.add_argument("--output-mode", choices=["full", "delta"], default="full", help="critic/revise: celý opravený graf (default), nebo jen změny (levnější, viz labeler/delta.py)")
+    run.add_argument("--normalize-taxonomy", action="store_true", help="critic/revise: výsledek smí obsahovat jen kategorie z entity_taxonomy.json (vynucuje i kód)")
     run.add_argument("--codex-service-tier", default=None, help="Service tier pro všechny codex fáze, např. fast (Fast mode)")
     run.add_argument("--taxonomy-mode", choices=["auto", "off", "user"], default="auto")
     run.add_argument("--user-taxonomy", default=None)
