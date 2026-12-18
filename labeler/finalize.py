@@ -629,6 +629,255 @@ def _graph_diff(orig_e: set, orig_r: set, final_graph: SkoGraph) -> dict:
     }
 
 
+def build_final_record(
+    ex: ExtractorResult, cr: Optional[CriticResult], *, label: str = "REAL",
+) -> tuple[dict, Optional[dict]]:
+    """
+    Sloučí extrakci s verdiktem kritika / revizora do finálního záznamu (tvar
+    FinalLabel jako dict). Pracuje s jedním dokumentem, korpus nepotřebuje.
+
+    Vrací (záznam, ukázka opravy pro stats.json nebo None).
+    """
+    # Snapshot PŮVODNÍHO (extractor) grafu PŘED jakoukoli mutací — pro
+    # deterministický diff (co kritik/revisor reálně změnil).
+    orig_e_keys = _entity_keys(ex.graph)
+    orig_r_keys = _relation_keys(ex.graph)
+
+    revisor_reasoning: Optional[str] = None
+
+    if cr is None:
+        final_graph = ex.graph
+        status = "ok"
+        critic_reasoning = "Critic chybí nebo tento záznam nebyl zpracován."
+        final_graph_source = "extractor_original"
+
+    elif cr.status == "revised" and cr.extractor_revised is not None:
+        # Feedback smyčka: revisor re-evaluoval kritiku a vrátil výsledek
+        final_graph = cr.extractor_revised
+        final_graph.build_triples()
+        status = "revised"
+        critic_reasoning = cr.reasoning
+        revisor_reasoning = cr.extractor_revised_reasoning
+        final_graph_source = "extractor_revised"
+
+    elif cr.status == "revised" and cr.corrected is not None:
+        # Standardní revised: použijeme graf navrhnutý criticem
+        final_graph = cr.corrected
+        final_graph.build_triples()
+        status = "revised"
+        critic_reasoning = cr.reasoning
+        final_graph_source = "critic_corrected"
+
+    elif cr.status == "reject" and cr.extractor_revised is not None:
+        # Feedback smyčka pro reject: revisor re-evaluoval a rozhodl se
+        final_graph = cr.extractor_revised
+        final_graph.build_triples()
+        status = "revised"
+        critic_reasoning = cr.reasoning
+        revisor_reasoning = cr.extractor_revised_reasoning
+        final_graph_source = "extractor_revised"
+
+    elif cr.status == "reject":
+        final_graph = ex.graph
+        status = "reject"
+        critic_reasoning = cr.reasoning
+        final_graph_source = "extractor_original"
+
+    else:
+        final_graph = ex.graph
+        status = "ok"
+        critic_reasoning = cr.reasoning
+        final_graph_source = "extractor_original"
+
+    # DEFENSIVE: recompute entity offsets proti aktuálnímu input_text.
+    # Pozice už byly spočítané v extract/critic/revise fázích, ALE merge
+    # boundary tu může selhat tiše: pokud LLM vrátil entitu s text="X"
+    # a offsety byly spočítané proti chunkovanému textu, po sloučení
+    # chunků (_merge_chunk_final_records) by mohly být offsety mimo.
+    # `compute_entity_positions` udělá idempotentní recheck.
+    # Garantuje invariant text[start:end] == entity.text po finalize.
+    try:
+        compute_entity_positions(ex.input_text, final_graph)
+    except Exception as e:
+        logger.warning(
+            f"[{label}] compute_entity_positions selhalo pro "
+            f"{ex.item_id}: {e}; pozice nechány tak, jak jsou."
+        )
+
+    # Pro jistotu vždy znovu sestavit triples podle finálních entit a relací.
+    final_graph.build_triples()
+
+    # GROUND-TRUTH diff: co se reálně změnilo extractor-original → finále.
+    # (critic_reasoning může LLM-tvrdit jinak; tohle je počítané z grafů.)
+    changes_applied = _graph_diff(orig_e_keys, orig_r_keys, final_graph)
+
+    fl = FinalLabel(
+        item_id=ex.item_id,
+        source_dataset=ex.source_dataset,
+        input_text=ex.input_text,
+        input_hash=ex.input_hash,
+        is_synthetic=ex.is_synthetic,
+        graph=final_graph,
+        critic_status=status,  # type: ignore[arg-type]
+        critic_reasoning=critic_reasoning,
+        revisor_reasoning=revisor_reasoning,
+        final_graph_source=final_graph_source,
+        changes_applied=changes_applied,
+        extractor_model=ex.model,
+        critic_model=cr.model if cr else "(missing)",
+        was_revised=(status == "revised"),
+    )
+
+    fl_dict = _to_jsonable(fl)
+    example = None
+    if status == "revised":
+        example = {
+            "item_id": ex.item_id,
+            "reasoning": critic_reasoning[:300],
+            "revisor_reasoning": (revisor_reasoning or "")[:300],
+            "final_graph_source": final_graph_source,
+            "changes_applied": changes_applied,
+            "orig_entities": len(ex.graph.entities),
+            "new_entities": len(final_graph.entities),
+            "orig_relations": len(ex.graph.relations),
+            "new_relations": len(final_graph.relations),
+        }
+    return fl_dict, example
+
+
+def normalize_records(
+    final_records: list[dict], normalize_opts: NormalizeOpts,
+    vote_stats: Optional[CorpusCategoryStats], *,
+    report_accumulator: Optional[NormalizationResult] = None, label: str = "REAL",
+) -> None:
+    """Pustí normalizační vrstvu na každý záznam (mění `record["graph"]`)."""
+    for record in final_records:
+        try:
+            graph = SkoGraph(**record["graph"])
+            norm_res = normalize_graph(
+                graph, record["input_text"], opts=normalize_opts,
+                corpus_stats=vote_stats,
+            )
+            record["graph"] = norm_res.graph.model_dump(mode="json")
+            if report_accumulator is not None:
+                report_accumulator.merge(norm_res)
+        except ValidationError as e:
+            logger.warning(
+                f"[{label}] Normalizace selhala pro {record.get('item_id')}: "
+                f"{e.errors()[:1]}"
+            )
+
+
+class BranchTotals:
+    """Součty pro stats.json. Sčítají se po dávkách záznamů, takže je lze
+    skládat i z dílů korpusu (viz labeler.shards)."""
+
+    def __init__(self) -> None:
+        self.n_total = 0
+        self.by_source: Counter[str] = Counter()
+        self.by_status: Counter[str] = Counter()
+        self.categories: Counter[str] = Counter()
+        self.relation_types: Counter[str] = Counter()
+        self.entities = 0
+        self.relations = 0
+        self.accepted = 0
+        self.rejected = 0
+        self.kp_stats: Counter[str] = Counter()
+        self.kp_items = 0
+
+    def add(self, final_records: list[dict]) -> None:
+        for record in final_records:
+            graph = SkoGraph(**record["graph"])
+            graph.build_triples()
+            record["graph"] = graph.model_dump(mode="json")
+
+            self.n_total += 1
+            self.by_source[record["source_dataset"]] += 1
+            self.by_status[record["critic_status"]] += 1
+            self.entities += len(graph.entities)
+            self.relations += len(graph.relations)
+            self.categories.update(e.category for e in graph.entities)
+            self.relation_types.update(r.relation for r in graph.relations)
+
+    def split(self, final_records: list[dict]) -> tuple[list[dict], list[dict]]:
+        """Rozdělí záznamy na (přijaté, odmítnuté) a oddělí keyphrase entity."""
+        # Reject záznamy (critic označil 50 %+ entit za nesmysl) NEpatří do
+        # hlavního trénovacího datasetu — naivní konzument by jinak trénoval na
+        # vadných labelech. Necháme je v odděleném souboru pro audit/transparenci.
+        # Statistiky (by_status, reject_rate) jsou spočítané nad VŠEMI záznamy,
+        # takže reject_rate zůstává přesný.
+        accepted = [r for r in final_records if r.get("critic_status") != "reject"]
+        rejected = [r for r in final_records if r.get("critic_status") == "reject"]
+
+        # Keyphrase entity (KEYPHRASE_*) nepatří do NER grafu — přesun do bloku
+        # "keyphrases" v témže záznamu; bezpečné relace se zachovají (viz
+        # _split_keyphrases). Zapnutí/vypnutí: FINAL_EXCLUDE_KEYPHRASES v .env.
+        if CONFIG.final_exclude_keyphrases:
+            for i, r in enumerate(accepted):
+                accepted[i], st = _split_keyphrases(r)
+                self.kp_stats.update(st)
+                self.kp_items += int("keyphrases" in accepted[i])
+        self.accepted += len(accepted)
+        self.rejected += len(rejected)
+        return accepted, rejected
+
+    def to_stats(self) -> dict:
+        """Položky stats.json odvozené jen ze součtů."""
+        n = max(self.n_total, 1)
+        return {
+            "total_items": self.n_total,
+            "by_source_dataset": dict(self.by_source),
+            "by_critic_status": dict(self.by_status),
+            "revision_rate_pct": round(100 * self.by_status.get("revised", 0) / n, 2),
+            "reject_rate_pct": round(100 * self.by_status.get("reject", 0) / n, 2),
+            "avg_entities_per_item": round(self.entities / n, 2) if self.n_total else 0,
+            "avg_relations_per_item": round(self.relations / n, 2) if self.n_total else 0,
+            "entity_categories_top": dict(self.categories.most_common(20)),
+            "relation_types_top": dict(self.relation_types.most_common(20)),
+            "accepted_items": self.accepted,
+            "rejected_items": self.rejected,
+            "keyphrases_excluded": CONFIG.final_exclude_keyphrases,
+            "keyphrase_items": self.kp_items,
+            "keyphrase_stats": dict(self.kp_stats),
+        }
+
+
+def branch_summary(
+    totals: BranchTotals, *, label: str, is_synth: bool, vote_summary: Optional[dict],
+    lemma_summary: Optional[dict], missing_critic: int, revised_examples: list[dict],
+    out_jsonl: Path, extraction_file: Path, critic_file: Optional[Path],
+) -> dict:
+    """Blok jedné větve do stats.json (pořadí klíčů je součást formátu)."""
+    t = totals.to_stats()
+    out_json = _json_array_path(out_jsonl)
+    rejected = out_jsonl.with_name(out_jsonl.stem + "_rejected" + out_jsonl.suffix)
+    return {
+        "label": label,
+        "dataset_kind": "synthetic" if is_synth else "real",
+        "total_items": t["total_items"],
+        "category_vote": vote_summary,
+        "stanza_lemma": lemma_summary,
+        "missing_critic": missing_critic,
+        **{k: t[k] for k in (
+            "by_source_dataset", "by_critic_status", "revision_rate_pct",
+            "reject_rate_pct", "avg_entities_per_item", "avg_relations_per_item",
+            "entity_categories_top", "relation_types_top",
+        )},
+        "revised_examples_first_20": revised_examples,
+        "output_file_jsonl": str(out_jsonl),
+        "output_file_json": str(out_json),
+        "output_file": str(out_json),
+        **{k: t[k] for k in (
+            "accepted_items", "rejected_items", "keyphrases_excluded",
+            "keyphrase_items", "keyphrase_stats",
+        )},
+        "output_file_rejected_jsonl": str(rejected),
+        "output_file_rejected_json": str(_json_array_path(rejected)),
+        "extraction_file": str(extraction_file),
+        "critic_file": str(critic_file) if critic_file else None,
+    }
+
+
 def _process_branch(
     *,
     label: str,
@@ -684,115 +933,11 @@ def _process_branch(
             logger.warning(f"[{label}] Skip nevalidní extraction: {e.errors()[:1]}")
             continue
 
-        # Snapshot PŮVODNÍHO (extractor) grafu PŘED jakoukoli mutací — pro
-        # deterministický diff (co kritik/revisor reálně změnil).
-        orig_e_keys = _entity_keys(ex.graph)
-        orig_r_keys = _relation_keys(ex.graph)
-
-        cr = crit_map.get(ex.item_id)
-        revisor_reasoning: Optional[str] = None
-
-        if cr is None:
-            missing_critic += 1
-            final_graph = ex.graph
-            status = "ok"
-            critic_reasoning = "Critic chybí nebo tento záznam nebyl zpracován."
-            final_graph_source = "extractor_original"
-
-        elif cr.status == "revised" and cr.extractor_revised is not None:
-            # Feedback smyčka: revisor re-evaluoval kritiku a vrátil výsledek
-            final_graph = cr.extractor_revised
-            final_graph.build_triples()
-            status = "revised"
-            critic_reasoning = cr.reasoning
-            revisor_reasoning = cr.extractor_revised_reasoning
-            final_graph_source = "extractor_revised"
-
-        elif cr.status == "revised" and cr.corrected is not None:
-            # Standardní revised: použijeme graf navrhnutý criticem
-            final_graph = cr.corrected
-            final_graph.build_triples()
-            status = "revised"
-            critic_reasoning = cr.reasoning
-            final_graph_source = "critic_corrected"
-
-        elif cr.status == "reject" and cr.extractor_revised is not None:
-            # Feedback smyčka pro reject: revisor re-evaluoval a rozhodl se
-            final_graph = cr.extractor_revised
-            final_graph.build_triples()
-            status = "revised"
-            critic_reasoning = cr.reasoning
-            revisor_reasoning = cr.extractor_revised_reasoning
-            final_graph_source = "extractor_revised"
-
-        elif cr.status == "reject":
-            final_graph = ex.graph
-            status = "reject"
-            critic_reasoning = cr.reasoning
-            final_graph_source = "extractor_original"
-
-        else:
-            final_graph = ex.graph
-            status = "ok"
-            critic_reasoning = cr.reasoning
-            final_graph_source = "extractor_original"
-
-        # DEFENSIVE: recompute entity offsets proti aktuálnímu input_text.
-        # Pozice už byly spočítané v extract/critic/revise fázích, ALE merge
-        # boundary tu může selhat tiše: pokud LLM vrátil entitu s text="X"
-        # a offsety byly spočítané proti chunkovanému textu, po sloučení
-        # chunků (_merge_chunk_final_records) by mohly být offsety mimo.
-        # `compute_entity_positions` udělá idempotentní recheck.
-        # Garantuje invariant text[start:end] == entity.text po finalize.
-        try:
-            compute_entity_positions(ex.input_text, final_graph)
-        except Exception as e:
-            logger.warning(
-                f"[{label}] compute_entity_positions selhalo pro "
-                f"{ex.item_id}: {e}; pozice nechány tak, jak jsou."
-            )
-
-        # Pro jistotu vždy znovu sestavit triples podle finálních entit a relací.
-        final_graph.build_triples()
-
-        # GROUND-TRUTH diff: co se reálně změnilo extractor-original → finále.
-        # (critic_reasoning může LLM-tvrdit jinak; tohle je počítané z grafů.)
-        changes_applied = _graph_diff(orig_e_keys, orig_r_keys, final_graph)
-
-        fl = FinalLabel(
-            item_id=ex.item_id,
-            source_dataset=ex.source_dataset,
-            input_text=ex.input_text,
-            input_hash=ex.input_hash,
-            is_synthetic=ex.is_synthetic,
-            graph=final_graph,
-            critic_status=status,  # type: ignore[arg-type]
-            critic_reasoning=critic_reasoning,
-            revisor_reasoning=revisor_reasoning,
-            final_graph_source=final_graph_source,
-            changes_applied=changes_applied,
-            extractor_model=ex.model,
-            critic_model=cr.model if cr else "(missing)",
-            was_revised=(status == "revised"),
-        )
-
-        fl_dict = _to_jsonable(fl)
+        fl_dict, example = build_final_record(ex, crit_map.get(ex.item_id), label=label)
+        missing_critic += int(ex.item_id not in crit_map)
         final_records.append(fl_dict)
-
-        if status == "revised" and len(revised_examples) < 20:
-            revised_examples.append(
-                {
-                    "item_id": ex.item_id,
-                    "reasoning": critic_reasoning[:300],
-                    "revisor_reasoning": (revisor_reasoning or "")[:300],
-                    "final_graph_source": final_graph_source,
-                    "changes_applied": changes_applied,
-                    "orig_entities": len(ex.graph.entities),
-                    "new_entities": len(final_graph.entities),
-                    "orig_relations": len(ex.graph.relations),
-                    "new_relations": len(final_graph.relations),
-                }
-            )
+        if example is not None and len(revised_examples) < 20:
+            revised_examples.append(example)
 
     # === Deterministická lemmatizace (Stanza, viz labeler.lemma) ============
     # PŘED merge chunků a PŘED hlasováním: konzistentní lemmata zlepšují
@@ -852,79 +997,18 @@ def _process_branch(
             f"auto_expand_mentions={normalize_opts.auto_expand_mentions}, "
             f"drop_uncertain_labels={normalize_opts.drop_uncertain_labels}"
         )
-        for record in final_records:
-            try:
-                graph = SkoGraph(**record["graph"])
-                norm_res = normalize_graph(
-                    graph, record["input_text"], opts=normalize_opts,
-                    corpus_stats=vote_stats,
-                )
-                record["graph"] = norm_res.graph.model_dump(mode="json")
-                if report_accumulator is not None:
-                    report_accumulator.merge(norm_res)
-            except ValidationError as e:
-                logger.warning(
-                    f"[{label}] Normalizace selhala pro {record.get('item_id')}: "
-                    f"{e.errors()[:1]}"
-                )
+        normalize_records(
+            final_records, normalize_opts, vote_stats,
+            report_accumulator=report_accumulator, label=label,
+        )
 
-    n_total = 0
-    by_source: Counter[str] = Counter()
-    by_status: Counter[str] = Counter()
-    cat_counter: Counter[str] = Counter()
-    rel_counter: Counter[str] = Counter()
+    totals = BranchTotals()
+    totals.add(final_records)
 
-    entity_counts: list[int] = []
-    relation_counts: list[int] = []
+    accepted_records, rejected_records = totals.split(final_records)
+    kp_stats, kp_items = totals.kp_stats, totals.kp_items
 
-    for record in final_records:
-        graph = SkoGraph(**record["graph"])
-        graph.build_triples()
-        record["graph"] = graph.model_dump(mode="json")
-
-        n_total += 1
-        by_source[record["source_dataset"]] += 1
-        by_status[record["critic_status"]] += 1
-
-        entity_counts.append(len(graph.entities))
-        relation_counts.append(len(graph.relations))
-
-        for entity in graph.entities:
-            cat_counter[entity.category] += 1
-
-        for relation in graph.relations:
-            rel_counter[relation.relation] += 1
-
-    # Reject záznamy (critic označil 50 %+ entit za nesmysl) NEpatří do
-    # hlavního trénovacího datasetu — naivní konzument by jinak trénoval na
-    # vadných labelech. Necháme je v odděleném souboru pro audit/transparenci.
-    # Statistiky (by_status, reject_rate) jsou spočítané OUTŠ nad VŠEMI záznamy,
-    # takže reject_rate zůstává přesný.
-    accepted_records = [
-        r for r in final_records if r.get("critic_status") != "reject"
-    ]
-    rejected_records = [
-        r for r in final_records if r.get("critic_status") == "reject"
-    ]
-
-    # Keyphrase entity (KEYPHRASE_*) nepatří do NER grafu — přesun do bloku
-    # "keyphrases" v témže záznamu; bezpečné relace se zachovají (viz
-    # _split_keyphrases). Zapnutí/vypnutí: FINAL_EXCLUDE_KEYPHRASES v .env.
-    kp_stats: Counter[str] = Counter()
-    kp_items = 0
-    if CONFIG.final_exclude_keyphrases:
-        split_records: list[dict] = []
-        for r in accepted_records:
-            new_r, st = _split_keyphrases(r)
-            split_records.append(new_r)
-            kp_stats.update(st)
-            kp_items += int("keyphrases" in new_r)
-        accepted_records = split_records
-
-    written_jsonl_path, written_json_path = _write_final_outputs(
-        out_jsonl_p,
-        accepted_records,
-    )
+    written_jsonl_path, _ = _write_final_outputs(out_jsonl_p, accepted_records)
 
     if CONFIG.final_exclude_keyphrases:
         dropped = {
@@ -942,58 +1026,19 @@ def _process_branch(
     rejected_jsonl_p = out_jsonl_p.with_name(
         out_jsonl_p.stem + "_rejected" + out_jsonl_p.suffix
     )
-    rejected_jsonl_path, rejected_json_path = _write_final_outputs(
-        rejected_jsonl_p,
-        rejected_records,
-    )
+    rejected_jsonl_path, _ = _write_final_outputs(rejected_jsonl_p, rejected_records)
     if rejected_records:
         logger.info(
             f"[{label}] {len(rejected_records)} reject záznamů odděleno do "
             f"{rejected_jsonl_path.name} (mimo hlavní {written_jsonl_path.name})"
         )
 
-    avg_entities = (
-        round(sum(entity_counts) / len(entity_counts), 2) if entity_counts else 0
+    return branch_summary(
+        totals, label=label, is_synth=is_synth, vote_summary=vote_summary,
+        lemma_summary=lemma_summary, missing_critic=missing_critic,
+        revised_examples=revised_examples, out_jsonl=written_jsonl_path,
+        extraction_file=ext_p, critic_file=crit_p if crit_p.exists() else None,
     )
-    avg_relations = (
-        round(sum(relation_counts) / len(relation_counts), 2) if relation_counts else 0
-    )
-
-    return {
-        "label": label,
-        "dataset_kind": "synthetic" if is_synth else "real",
-        "total_items": n_total,
-        "category_vote": vote_summary,
-        "stanza_lemma": lemma_summary,
-        "missing_critic": missing_critic,
-        "by_source_dataset": dict(by_source),
-        "by_critic_status": dict(by_status),
-        "revision_rate_pct": round(
-            100 * by_status.get("revised", 0) / max(n_total, 1),
-            2,
-        ),
-        "reject_rate_pct": round(
-            100 * by_status.get("reject", 0) / max(n_total, 1),
-            2,
-        ),
-        "avg_entities_per_item": avg_entities,
-        "avg_relations_per_item": avg_relations,
-        "entity_categories_top": dict(cat_counter.most_common(20)),
-        "relation_types_top": dict(rel_counter.most_common(20)),
-        "revised_examples_first_20": revised_examples,
-        "output_file_jsonl": str(written_jsonl_path),
-        "output_file_json": str(written_json_path),
-        "output_file": str(written_json_path),
-        "accepted_items": len(accepted_records),
-        "rejected_items": len(rejected_records),
-        "keyphrases_excluded": CONFIG.final_exclude_keyphrases,
-        "keyphrase_items": kp_items,
-        "keyphrase_stats": dict(kp_stats),
-        "output_file_rejected_jsonl": str(rejected_jsonl_path),
-        "output_file_rejected_json": str(rejected_json_path),
-        "extraction_file": str(ext_p),
-        "critic_file": str(crit_p) if crit_p.exists() else None,
-    }
 
 
 def run_finalize(

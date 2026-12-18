@@ -109,6 +109,29 @@ Fáze jdou pustit i jednotlivě (`taxonomy`, `extract`, `critic`, `revise`,
 | `--limit N` | jen prvních N položek |
 | `--drop-intermediate` | finalize smaže `extractions*`/`critic_results*` (chování `labeler.main`); default je ponechat |
 
+## 3b. Velký dataset po dílech (desítky tisíc položek a víc)
+
+`labeler.agentic` i `finalize` drží celý dataset v paměti. Nad hotovou extrakcí
+(`extractions.jsonl`, klidně s více datasety) proto použij `labeler.shards`:
+
+```bash
+.venv/bin/python -m labeler.shards split $RUN --source extractions.jsonl --dataset muj-dataset --taxonomy entity_taxonomy.json
+setsid nohup .venv/bin/python -m labeler.shards run $RUN --shards 10 -- \
+  --output-mode delta --normalize-taxonomy --parallel 8 --revise-effort medium > $RUN/run.log 2>&1 < /dev/null &
+.venv/bin/python -m labeler.shards status $RUN        # průběh; události v $RUN/status.log
+.venv/bin/python -m labeler.shards finalize $RUN      # kdykoli nad hotovými díly, lze opakovat
+.venv/bin/python -m labeler.shards export $RUN vystup.zip
+```
+
+- Díly jsou náhodné vzorky, prvních N dílů je tedy reprezentativní část datasetu.
+- Stejný příkaz `run` naváže; bez `--shards` pokračuje do konce. Přepínače za `--`
+  se zapamatují a pro další díly je nelze změnit.
+- Nad `--max-codex-pct` / `--max-claude-pct` (default 80 % týdenního limitu) běh
+  čeká na reset; s `--stop-at-cap` na stropu skončí. Při málo místa, výpadku nebo >2 % nepovedených položek se zastaví
+  a důvod napíše do `status.log`.
+- `--output-mode delta` = modely vracejí jen změny (řádově třetinová cena revize),
+  `--normalize-taxonomy` = výsledek smí mít jen kategorie z `entity_taxonomy.json`.
+
 ## 4. Shrnutí pro uživatele
 
 Z `status` a `$RUN/checkpoints/stats.json` uveď: počet záznamů ve
