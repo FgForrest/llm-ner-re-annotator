@@ -14,11 +14,14 @@ if [ ! -x .venv/bin/python ]; then
   }
 fi
 .venv/bin/python -m pip install -q --upgrade pip
-.venv/bin/python -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+# torch 2.16+ odmítá starší formát, ve kterém jsou modely Stanza 1.11; lemmatizace by se
+# pak ve finalize jen tiše přeskočila.
+.venv/bin/python -m pip install -q 'torch<2.16' --index-url https://download.pytorch.org/whl/cpu
 .venv/bin/python -m pip install -q pydantic==2.10.4 httpx==0.28.1 stanza==1.11.1 pytest
 .venv/bin/python -c "import stanza; stanza.download('${STANZA_LANG:-cs}', processors='tokenize,mwt,pos,lemma', verbose=False)"
 
 for cli in claude codex; do
   command -v "$cli" >/dev/null || echo "POZOR: CLI '$cli' není v PATH — fáze, které ho používají, selžou." >&2
 done
+.venv/bin/python -c "from labeler.lemma import get_lemmatizer as g; assert g().available"
 echo "OK — .venv připraveno. Test: .venv/bin/python -m pytest tests/test_agentic.py -q"

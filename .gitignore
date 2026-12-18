@@ -1,0 +1,9 @@
+# Prostředí a cache
+.venv/
+__pycache__/
+.pytest_cache/
+
+# Data a běhy (texty zákazníků, gigabajty)
+/data/
+/runs/
+/checkpoints/
