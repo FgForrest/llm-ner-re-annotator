@@ -232,8 +232,10 @@ class Backend:
         # ani AGENTS.md a nemá co spouštět — jen odpoví textem.
         # Složka je stálá: její cesta je v úvodním kontextu codexu a náhodný název
         # by u každého volání zneplatnil cache všeho, co je za ní (~2 300 tokenů).
-        cwd = Path(tempfile.gettempdir()) / f"labeler-codex-{os.getuid()}"
-        cwd.mkdir(mode=0o700, exist_ok=True)
+        # V domovské složce, ne v /tmp: předvídatelný název by tam mohl předem
+        # založit někdo jiný a podstrčit codexu AGENTS.md.
+        cwd = Path.home() / ".cache" / "labeler" / "codex-cwd"
+        cwd.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="labeler-codex-out-") as tmp:
             out_path = Path(tmp) / "last_message.txt"
             argv = [
