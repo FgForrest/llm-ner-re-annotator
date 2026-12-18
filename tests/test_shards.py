@@ -356,6 +356,7 @@ def test_run_refuses_changed_procedure(prepared, checkpoint_dir, monkeypatch):
     started = []
     monkeypatch.setattr(shards.Runner, "start", lambda self: started.append(1) or 0)
     monkeypatch.setattr(shards.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(shards, "_my_shards", lambda run: run.shards)  # bez sítě
     argv = ["run", str(run.root), "--", "--output-mode", "delta", "--normalize-taxonomy"]
     assert shards.cmd_run(shards.parse_args(argv)) == 0
     assert shards.cmd_run(shards.parse_args(["run", str(run.root)])) == 0  # navázání

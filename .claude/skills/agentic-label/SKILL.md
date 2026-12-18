@@ -132,6 +132,23 @@ setsid nohup .venv/bin/python -m labeler.shards run $RUN --shards 10 -- \
 - `--output-mode delta` = modely vracejí jen změny (řádově třetinová cena revize),
   `--normalize-taxonomy` = výsledek smí mít jen kategorie z `entity_taxonomy.json`.
 
+### Víc lidí na jednom běhu
+
+Díly se rezervují ve větvi `shard-claims` (čísla dílů a přezdívky, nic z dat) a
+`run` pak počítá jen vlastní. Postup pro hlavní běh:
+
+```bash
+.venv/bin/python -m labeler.shards claim $RUN --owner <přezdívka> --count 20
+.venv/bin/python -m labeler.shards pack $RUN dily.zip           # volné díly pro pomocníka
+.venv/bin/python -m labeler.shards merge $RUN vysledky.zip      # jeho výsledky zpět
+.venv/bin/python -m labeler.shards run $RUN …                   # dopočítá lemmatizaci
+```
+
+Pomocník si přepne na stejnou větev kódu a řídí se skillem `shard-worker`. Vrací
+kritiku a revizi, ne hotový export: finalizace hlasuje přes celý korpus a pouští se
+jednou nad vším. Zip s díly obsahuje texty zákazníka, do gitu nepatří. Když `claim`
+nemůže pushnout, vypíše přesný příkaz k ručnímu pushi.
+
 ## 4. Shrnutí pro uživatele
 
 Z `status` a `$RUN/checkpoints/stats.json` uveď: počet záznamů ve
