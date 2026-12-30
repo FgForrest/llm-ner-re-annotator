@@ -327,6 +327,8 @@ def test_parse_limits():
     now = dt.datetime(2026, 12, 30, 12, tzinfo=dt.timezone.utc)
     text = "Current week (all models): 28% used · day 2 of 7 · resets Jan 2, 4pm (UTC)\n"
     assert parse_claude_usage(text, now) == Usage(28, dt.datetime(2027, 1, 2, 16, tzinfo=dt.timezone.utc))
+    with_year = "Current week (all models): 0% used · resets Jan 6, 2027, 4pm (UTC)\n"
+    assert parse_claude_usage(with_year, now) == Usage(0, dt.datetime(2027, 1, 6, 16, tzinfo=dt.timezone.utc))
     today = "Current week (all models): 9% used · resets 11:30am (UTC)"
     assert parse_claude_usage(today, now).resets_at == dt.datetime(2026, 12, 31, 11, 30, tzinfo=dt.timezone.utc)
     assert parse_claude_usage("nic", now) is None

@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 _CLAUDE_RE = re.compile(
     r"Current week \(all models\):\s*(\d+)% used.*?resets\s+"
-    r"(?:([A-Z][a-z]{2})\s+(\d{1,2}),\s*)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(UTC\)",
+    r"(?:([A-Z][a-z]{2})\s+(\d{1,2}),\s*(?:(\d{4}),\s*)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(UTC\)",
 )
 
 
@@ -38,14 +38,16 @@ def parse_claude_usage(text: str, now: dt.datetime) -> Optional[Usage]:
     m = _CLAUDE_RE.search(text)
     if m is None:
         return None
-    pct, month, day, hour, minute, ampm = m.groups()
+    pct, month, day, year, hour, minute, ampm = m.groups()
     reset = now.replace(
         hour=int(hour) % 12 + (12 if ampm == "pm" else 0), minute=int(minute or 0),
         second=0, microsecond=0,
     )
     if month:
         reset = reset.replace(month=dt.datetime.strptime(month, "%b").month, day=int(day))
-        if reset < now - dt.timedelta(days=180):  # reset až v lednu
+        if year:
+            reset = reset.replace(year=int(year))
+        elif reset < now - dt.timedelta(days=180):  # reset až v lednu
             reset = reset.replace(year=reset.year + 1)
     elif reset < now:
         reset += dt.timedelta(days=1)
